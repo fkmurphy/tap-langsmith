@@ -54,7 +54,7 @@ def test_stream_declares_primary_key_and_replication():
     stream = tap.discover_streams()[0]
     assert stream.primary_keys == ["id"]
     assert stream.replication_key == "start_time"
-    assert stream.is_sorted is True
+    assert stream.is_sorted is False
 
 
 def test_stream_schema_is_valid_json_schema():

@@ -1,7 +1,7 @@
 """Unit tests for the parts of the tap that actually broke in production.
 
 Each test exercises one named branch in `tap.py`:
-    - `_build_filter`     — base filter + bookmark composition
+    - `to_v1_shape`       — v2 items mapped onto the v1 columns
     - `_get_initial_bookmark` — context state -> tap_state -> config -> default
     - `prepare_request_payload` — payload structure and pagination cursor
     - `parse_response` — the configurable rate-limit delay
@@ -23,9 +23,11 @@ import pytest
 from tap_langsmith.tap import (
     DEFAULT_LOOKBACK_HOURS,
     DEFAULT_REQUEST_DELAY_SECONDS,
+    RUN_SELECTS,
     LangSmithStream,
     LangSmithTap,
     strip_null_characters,
+    to_v1_shape,
 )
 
 MINIMAL_CONFIG = {
@@ -41,41 +43,74 @@ def _stream(extra_config: dict | None = None) -> LangSmithStream:
 
 
 # ---------------------------------------------------------------------------
-# _build_filter
+# to_v1_shape
 # ---------------------------------------------------------------------------
 
-class TestBuildFilter:
-    def test_default_no_bookmark_returns_is_root(self):
-        s = _stream()
-        assert s._build_filter(None) == "eq(is_root, true)"
+class TestToV1Shape:
+    def test_lowercases_run_type_and_status(self):
+        shaped = to_v1_shape({"run_type": "CHAIN", "status": "SUCCESS"})
+        assert shaped["run_type"] == "chain"
+        assert shaped["status"] == "success"
 
-    def test_default_with_bookmark_ands_clauses(self):
-        s = _stream()
-        bk = "2026-01-15T00:00:00Z"
-        assert s._build_filter(bk) == f'and(eq(is_root, true), gte(start_time, "{bk}"))'
+    def test_keeps_lowercase_values(self):
+        shaped = to_v1_shape({"run_type": "llm", "status": "error"})
+        assert (shaped["run_type"], shaped["status"]) == ("llm", "error")
 
-    def test_is_root_only_false_drops_base_filter(self):
-        s = _stream({"is_root_only": False})
-        assert s._build_filter(None) == ""
+    def test_parent_run_id_is_the_closest_ancestor(self):
+        shaped = to_v1_shape({"parent_run_ids": ["root", "middle", "parent"]})
+        assert shaped["parent_run_id"] == "parent"
+        assert "parent_run_ids" not in shaped
 
-    def test_is_root_only_false_with_bookmark_emits_only_replication_clause(self):
-        s = _stream({"is_root_only": False})
-        bk = "2026-01-15T00:00:00Z"
-        assert s._build_filter(bk) == f'gte(start_time, "{bk}")'
+    def test_root_has_no_parent(self):
+        assert to_v1_shape({"parent_run_ids": []})["parent_run_id"] is None
+        assert to_v1_shape({})["parent_run_id"] is None
 
-    def test_custom_filter_replaces_default(self):
-        s = _stream({"filter": 'eq(status, "error")'})
-        assert s._build_filter(None) == 'eq(status, "error")'
+    def test_project_id_becomes_session_id(self):
+        shaped = to_v1_shape({"project_id": "p-1"})
+        assert shaped["session_id"] == "p-1"
+        assert "project_id" not in shaped
 
-    def test_custom_filter_combined_with_bookmark(self):
-        s = _stream({"filter": 'eq(status, "error")'})
-        bk = "2026-01-15T00:00:00Z"
-        assert s._build_filter(bk) == f'and(eq(status, "error"), gte(start_time, "{bk}"))'
+    def test_unwraps_raw_details(self):
+        shaped = to_v1_shape({
+            "prompt_token_details": {"raw": {"cache_read": 100}},
+            "completion_token_details": {"raw": {"reasoning": 5}},
+            "prompt_cost_details": {"raw": {"cache_read": 0.01}},
+            "completion_cost_details": {"raw": {}},
+        })
+        assert shaped["prompt_token_details"] == {"cache_read": 100}
+        assert shaped["completion_token_details"] == {"reasoning": 5}
+        assert shaped["prompt_cost_details"] == {"cache_read": 0.01}
+        assert shaped["completion_cost_details"] == {}
 
-    def test_custom_filter_overrides_is_root_only(self):
-        """When `filter` is explicitly set, `is_root_only` is ignored."""
-        s = _stream({"filter": 'eq(status, "error")', "is_root_only": True})
-        assert "is_root" not in s._build_filter(None)
+    def test_leaves_unwrapped_details_and_nulls_alone(self):
+        shaped = to_v1_shape({"prompt_token_details": {"cache_read": 1}, "prompt_cost_details": None})
+        assert shaped["prompt_token_details"] == {"cache_read": 1}
+        assert shaped["prompt_cost_details"] is None
+
+    def test_missing_tokens_are_zero_like_v1(self):
+        """v1 sent 0 for runs without model usage; v2 omits the field. AVG over tokens depends on it."""
+        shaped = to_v1_shape({"total_tokens": None, "prompt_tokens": 7})
+        assert (shaped["total_tokens"], shaped["prompt_tokens"], shaped["completion_tokens"]) == (0, 7, 0)
+
+    def test_missing_cost_stays_null_like_v1(self):
+        assert to_v1_shape({}).get("total_cost") is None
+
+    def test_drops_query_metadata_and_keeps_the_rest(self):
+        row = {"id": "r1", "query_metadata": None, "extra": {"metadata": {"channel": "slack"}}, "total_cost": 0.5}
+        assert to_v1_shape(row) == {
+            "id": "r1",
+            "extra": {"metadata": {"channel": "slack"}},
+            "total_cost": 0.5,
+            "parent_run_id": None,
+            "total_tokens": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }
+
+    def test_does_not_mutate_input(self):
+        row = {"run_type": "CHAIN", "parent_run_ids": ["a"]}
+        to_v1_shape(row)
+        assert row == {"run_type": "CHAIN", "parent_run_ids": ["a"]}
 
 
 # ---------------------------------------------------------------------------
@@ -91,8 +126,35 @@ class TestInitialBookmark:
     def test_falls_back_to_tap_state_bookmarks(self):
         s = _stream()
         with patch.object(s, "get_context_state", return_value={}), \
-             patch.object(LangSmithStream, "tap_state", new={"bookmarks": {"tap-langsmith": {"start_time": "tap-state-value"}}}):
+             patch.object(LangSmithStream, "tap_state", new={"bookmarks": {"tap-langsmith": {
+                 "replication_key": "start_time", "replication_key_value": "tap-state-value"}}}):
             assert s._get_initial_bookmark(context=None) == "tap-state-value"
+
+    def test_state_bookmark_is_rewound_by_default_overlap(self):
+        s = _stream()
+        with patch.object(s, "get_context_state", return_value={"replication_key_value": "2026-12-02T21:41:00.770001"}):
+            assert s._get_initial_bookmark(context=None) == "2026-12-02T19:41:00Z"
+
+    def test_state_bookmark_honors_overlap_config(self):
+        s = _stream({"overlap_minutes": 30})
+        with patch.object(s, "get_context_state", return_value={"replication_key_value": "2026-12-02T21:41:00Z"}):
+            assert s._get_initial_bookmark(context=None) == "2026-12-02T21:11:00Z"
+
+    def test_zero_overlap_keeps_state_bookmark(self):
+        s = _stream({"overlap_minutes": 0})
+        with patch.object(s, "get_context_state", return_value={"replication_key_value": "2026-12-02T21:41:00+00:00"}):
+            assert s._get_initial_bookmark(context=None) == "2026-12-02T21:41:00Z"
+
+    def test_naive_state_bookmark_is_utc(self):
+        """The loader wrote v1 bookmarks without offset; reading them as local time shifts the window."""
+        s = _stream()
+        assert s._iso_utc(s._parse_iso("2026-12-02T21:41:00.770001")) == "2026-12-02T21:41:00Z"
+
+    def test_overlap_does_not_apply_to_config_start_time(self):
+        s = _stream({"start_time": "2025-12-01T00:00:00Z"})
+        with patch.object(s, "get_context_state", return_value={}), \
+             patch.object(LangSmithStream, "tap_state", new={}):
+            assert s._get_initial_bookmark(context=None) == "2025-12-01T00:00:00Z"
 
     def test_falls_back_to_start_time_config(self):
         s = _stream({"start_time": "2025-12-01T00:00:00Z"})
@@ -139,55 +201,67 @@ class TestInitialBookmark:
 
 class TestRequestPayload:
     def _payload(self, stream, next_token=None, bookmark="2026-01-15T00:00:00Z"):
-        # Bypass _get_initial_bookmark for deterministic input.
-        stream._initial_bookmark = bookmark
-        with patch.object(stream, "get_starting_replication_key_value", return_value=bookmark):
+        stream._initial_bookmark = None
+        with patch.object(stream, "_get_initial_bookmark", return_value=bookmark):
             return stream.prepare_request_payload(context=None, next_page_token=next_token)
 
-    def test_payload_includes_required_fields(self):
-        s = _stream()
-        payload = self._payload(s)
-        for key in ("session", "filter", "limit", "order", "skip_pagination", "select"):
-            assert key in payload, f"payload missing key: {key}"
-
-    def test_payload_session_uses_config(self):
+    def test_payload_targets_project_and_window(self):
         s = _stream({"session_id": "deadbeef-cafe-babe-dead-beefcafebabe"})
-        payload = self._payload(s)
-        assert payload["session"] == ["deadbeef-cafe-babe-dead-beefcafebabe"]
-
-    def test_payload_limit_matches_page_size(self):
-        s = _stream({"page_size": 25})
-        payload = self._payload(s)
-        assert payload["limit"] == 25
-
-    def test_payload_order_is_asc(self):
-        s = _stream()
-        payload = self._payload(s)
-        assert payload["order"] == "asc"
-
-    def test_payload_filter_combines_bookmark_when_present(self):
-        s = _stream()
         payload = self._payload(s, bookmark="2026-01-15T00:00:00Z")
-        assert "gte(start_time" in payload["filter"]
-        assert "eq(is_root, true)" in payload["filter"]
+        assert payload["project_ids"] == ["deadbeef-cafe-babe-dead-beefcafebabe"]
+        assert payload["min_start_time"] == "2026-01-15T00:00:00Z"
+        assert payload["max_start_time"] > payload["min_start_time"]
+
+    def test_min_start_time_is_always_sent(self):
+        """v2 silently scopes the query to the last 24 h when it is missing."""
+        s = _stream()
+        with patch.object(s, "_default_start_time", return_value="2026-01-01T00:00:00Z"):
+            payload = self._payload(s, bookmark="not-a-date")
+        assert payload["min_start_time"] == "2026-01-01T00:00:00Z"
+
+    def test_window_is_fixed_across_pages(self):
+        s = _stream()
+        first = self._payload(s)
+        with patch.object(s, "_get_initial_bookmark", side_effect=AssertionError("re-read bookmark")):
+            second = s.prepare_request_payload(context=None, next_page_token="c2")
+        assert (second["min_start_time"], second["max_start_time"]) == (
+            first["min_start_time"], first["max_start_time"],
+        )
+
+    def test_page_size_matches_config(self):
+        assert self._payload(_stream({"page_size": 25}))["page_size"] == 25
+
+    def test_roots_by_default(self):
+        payload = self._payload(_stream())
+        assert payload["is_root"] is True
+        assert "filter" not in payload
+
+    def test_is_root_only_false_extracts_every_run(self):
+        payload = self._payload(_stream({"is_root_only": False}))
+        assert "is_root" not in payload
+        assert "filter" not in payload
+
+    def test_custom_filter_replaces_roots_default(self):
+        payload = self._payload(_stream({"filter": 'eq(run_type, "llm")', "is_root_only": True}))
+        assert payload["filter"] == 'eq(run_type, "llm")'
+        assert "is_root" not in payload
+
+    def test_subtree_usage_keeps_root_totals(self):
+        """Without it the root only carries its own tokens and cost, and every cost panel reads null."""
+        assert self._payload(_stream())["include_subtree_usage"] is True
 
     def test_cursor_added_when_paginating(self):
-        s = _stream()
-        payload = self._payload(s, next_token="some-cursor")
-        assert payload["cursor"] == "some-cursor"
+        assert self._payload(_stream(), next_token="some-cursor")["cursor"] == "some-cursor"
 
     def test_no_cursor_on_first_page(self):
-        s = _stream()
-        payload = self._payload(s, next_token=None)
-        assert "cursor" not in payload
+        assert "cursor" not in self._payload(_stream(), next_token=None)
 
-    def test_select_contains_critical_columns(self):
-        """If LangSmith ever drops a column from the select list, downstream
-        consumers (Postgres tables, Grafana queries) start emitting nulls."""
-        s = _stream()
-        payload = self._payload(s)
-        for col in ("id", "trace_id", "start_time", "total_tokens", "total_cost", "thread_id"):
-            assert col in payload["select"], f"select missing critical column: {col}"
+    def test_selects_cover_critical_columns(self):
+        """A column missing from selects is silently absent from the response."""
+        payload = self._payload(_stream())
+        assert payload["selects"] == RUN_SELECTS
+        for col in ("ID", "TRACE_ID", "START_TIME", "TOTAL_TOKENS", "TOTAL_COST", "THREAD_ID", "EXTRA", "PARENT_RUN_IDS"):
+            assert col in payload["selects"], f"selects missing critical column: {col}"
 
 
 # ---------------------------------------------------------------------------
@@ -197,10 +271,10 @@ class TestRequestPayload:
 class TestParseResponse:
     def _mock_response(self, runs):
         m = Mock()
-        m.json.return_value = {"runs": runs}
+        m.json.return_value = {"items": runs, "next_cursor": None}
         return m
 
-    def test_extracts_runs_array(self):
+    def test_extracts_items_array(self):
         s = _stream({"request_delay_seconds": 0})  # no sleep during tests
         sample = [{"id": "r1"}, {"id": "r2"}]
         assert s.parse_response(self._mock_response(sample)) == sample
@@ -208,7 +282,7 @@ class TestParseResponse:
     def test_returns_empty_list_when_no_runs(self):
         s = _stream({"request_delay_seconds": 0})
         m = Mock()
-        m.json.return_value = {}  # API returned no runs key
+        m.json.return_value = {}
         assert s.parse_response(m) == []
 
     def test_zero_delay_skips_sleep(self):
@@ -254,6 +328,16 @@ class TestStreamConfig:
         headers = s.http_headers
         assert headers["X-Api-Key"] == "lsv2_pt_specific"
         assert headers["Content-Type"] == "application/json"
+        assert "X-Tenant-Id" not in headers
+
+    def test_http_headers_carry_workspace_when_set(self):
+        assert _stream({"workspace_id": "ws-1"}).http_headers["X-Tenant-Id"] == "ws-1"
+
+    def test_next_page_token_reads_next_cursor(self):
+        assert _stream().next_page_token_jsonpath == "$.next_cursor"
+
+    def test_path_is_v2_runs_query(self):
+        assert _stream().path == "/api/v2/runs/query"
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +347,7 @@ class TestStreamConfig:
 @pytest.mark.parametrize("attr,expected", [
     ("primary_keys", ["id"]),
     ("replication_key", "start_time"),
-    ("is_sorted", True),
+    ("is_sorted", False),
 ])
 def test_stream_critical_attributes(attr, expected):
     """If any of these change silently, the upsert path in target-postgres
@@ -299,4 +383,12 @@ class TestStripNullCharacters:
         assert strip_null_characters(row) == row
 
     def test_stream_post_process_applies_it(self):
-        assert _stream().post_process({"outputs": {"text": "a\u0000"}}) == {"outputs": {"text": "a"}}
+        row = {"outputs": {"text": "a\u0000"}, "run_type": "CHAIN"}
+        assert _stream().post_process(row) == {
+            "outputs": {"text": "a"},
+            "run_type": "chain",
+            "parent_run_id": None,
+            "total_tokens": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }

@@ -9,9 +9,24 @@ from singer_sdk.streams import RESTStream
 
 DEFAULT_API_URL = "https://api.smith.langchain.com"
 DEFAULT_LOOKBACK_HOURS = 36
-DEFAULT_REQUEST_DELAY_SECONDS = 10
+DEFAULT_REQUEST_DELAY_SECONDS = 1
 DEFAULT_PAGE_SIZE = 80
+DEFAULT_OVERLAP_MINUTES = 120
 DEFAULT_IS_ROOT_ONLY = True
+
+RUN_SELECTS = [
+    "ID", "NAME", "RUN_TYPE", "STATUS", "START_TIME", "END_TIME", "FIRST_TOKEN_TIME", "ERROR", "EXTRA", "EVENTS",
+    "INPUTS", "INPUTS_PREVIEW", "OUTPUTS", "OUTPUTS_PREVIEW", "PARENT_RUN_IDS", "PROJECT_ID", "TRACE_ID",
+    "THREAD_ID", "TAGS", "FEEDBACK_STATS", "TOTAL_TOKENS", "PROMPT_TOKENS", "COMPLETION_TOKENS",
+    "PROMPT_TOKEN_DETAILS", "COMPLETION_TOKEN_DETAILS", "TOTAL_COST", "PROMPT_COST", "COMPLETION_COST",
+    "PROMPT_COST_DETAILS", "COMPLETION_COST_DETAILS", "PRICE_MODEL_ID",
+]
+
+TOKEN_FIELDS = ("total_tokens", "prompt_tokens", "completion_tokens")
+
+DETAIL_FIELDS = (
+    "prompt_token_details", "completion_token_details", "prompt_cost_details", "completion_cost_details",
+)
 
 
 def strip_null_characters(value):
@@ -29,6 +44,33 @@ def strip_null_characters(value):
     return value
 
 
+def to_v1_shape(row: dict) -> dict:
+    """Map a /api/v2/runs/query item onto the columns /api/v1/runs/query produced."""
+    shaped = dict(row)
+    shaped.pop("query_metadata", None)
+
+    for field in ("run_type", "status"):
+        if isinstance(shaped.get(field), str):
+            shaped[field] = shaped[field].lower()
+
+    parent_run_ids = shaped.pop("parent_run_ids", None) or []
+    shaped["parent_run_id"] = parent_run_ids[-1] if parent_run_ids else None
+
+    if "project_id" in shaped:
+        shaped["session_id"] = shaped.pop("project_id")
+
+    for field in TOKEN_FIELDS:
+        if shaped.get(field) is None:
+            shaped[field] = 0
+
+    for field in DETAIL_FIELDS:
+        details = shaped.get(field)
+        if isinstance(details, dict) and "raw" in details:
+            shaped[field] = details["raw"]
+
+    return shaped
+
+
 class LangSmithStream(RESTStream):
     name = "tap-langsmith"
     primary_keys = ["id"]
@@ -36,7 +78,7 @@ class LangSmithStream(RESTStream):
 
     @property
     def is_sorted(self) -> bool:
-        return True
+        return False
 
     @property
     def url_base(self) -> str:
@@ -85,7 +127,7 @@ class LangSmithStream(RESTStream):
 
     @property
     def path(self) -> str:
-        return "/api/v1/runs/query"
+        return "/api/v2/runs/query"
 
     @property
     def rest_method(self) -> str:
@@ -97,20 +139,25 @@ class LangSmithStream(RESTStream):
 
     @property
     def next_page_token_jsonpath(self) -> str:
-        return "$.cursors.next"
+        return "$.next_cursor"
 
     @property
     def http_headers(self):
-        return {
+        headers = {
             "X-Api-Key": self.config["api_key"],
             "Content-Type": "application/json",
         }
+        workspace_id = self.config.get("workspace_id")
+        if workspace_id:
+            headers["X-Tenant-Id"] = workspace_id
+        return headers
 
     def _iso_utc(self, dt: datetime) -> str:
         return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def _parse_iso(self, s: str) -> datetime:
-        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
     def _default_start_time(self) -> str:
         hours = int(self.config.get("lookback_hours", DEFAULT_LOOKBACK_HOURS))
@@ -119,6 +166,7 @@ class LangSmithStream(RESTStream):
     def __init__(self, tap, name=None):
         super().__init__(tap, name)
         self._initial_bookmark = None
+        self._sync_upper_bound = None
 
     def _get_initial_bookmark(self, context):
         ctx_state = self.get_context_state(context)
@@ -129,9 +177,11 @@ class LangSmithStream(RESTStream):
             bookmarks = tap_state.get("bookmarks", {})
             stream_bk = bookmarks.get(self.name, {})
             self.logger.info(f"Setting bookmark - from tap state {stream_bk}")
-            bk = stream_bk.get(self.replication_key)
+            bk = stream_bk.get("replication_key_value")
 
-        if not bk:
+        if bk:
+            bk = self._with_overlap(bk)
+        else:
             conf_bk = self.config.get("start_time")
             if conf_bk:
                 try:
@@ -150,56 +200,51 @@ class LangSmithStream(RESTStream):
         self.logger.info(f"final bookmark set {bk}")
         return bk
 
-    def _build_filter(self, bookmark_iso_ts: str | None) -> str:
-        base_filter = self.config.get("filter")
-        if base_filter is None:
-            base_filter = "eq(is_root, true)" if self.config.get("is_root_only", DEFAULT_IS_ROOT_ONLY) else ""
+    def _with_overlap(self, state_bookmark: str) -> str:
+        minutes = int(self.config.get("overlap_minutes", DEFAULT_OVERLAP_MINUTES))
+        try:
+            rewound = self._parse_iso(str(state_bookmark)) - timedelta(minutes=minutes)
+        except ValueError:
+            return state_bookmark
+        self.logger.info(f"Setting bookmark - from state {state_bookmark}, minus {minutes} min overlap")
+        return self._iso_utc(rewound)
 
-        if not bookmark_iso_ts:
-            return base_filter
-
-        replication_clause = f'gte(start_time, "{bookmark_iso_ts}")'
-        if not base_filter:
-            return replication_clause
-        return f"and({base_filter}, {replication_clause})"
+    def _roots_only(self) -> bool:
+        return self.config.get("filter") is None and self.config.get("is_root_only", DEFAULT_IS_ROOT_ONLY)
 
     def prepare_request_payload(self, context, next_page_token):
         last_start_time = self.get_starting_replication_key_value(context)
         self.logger.info(f"Preparado filtros {self.tap_state} {last_start_time}")
         if self._initial_bookmark is None:
             self._initial_bookmark = self._get_initial_bookmark(context)
+            self._sync_upper_bound = self._iso_utc(datetime.now(timezone.utc))
             self.logger.info(f"Initial bookmark for this run: {self._initial_bookmark}")
 
-        bookmark_iso = None
-        if self._initial_bookmark:
-            try:
-                bookmark_iso = self._iso_utc(self._parse_iso(str(self._initial_bookmark)))
-            except Exception:
-                self.logger.warning(
-                    f"Could not parse initial bookmark '{self._initial_bookmark}', using base filter only"
-                )
+        try:
+            min_start_time = self._iso_utc(self._parse_iso(str(self._initial_bookmark)))
+        except Exception:
+            min_start_time = self._default_start_time()
+            self.logger.warning(
+                f"Could not parse initial bookmark '{self._initial_bookmark}', falling back to {min_start_time}"
+            )
 
-        filter_str = self._build_filter(bookmark_iso)
         payload = {
-            "session": [self.config["session_id"]],
-            "filter": filter_str,
-            "limit": self.page_size,
-            "order": "asc",
-            "skip_pagination": False,
-            "select": [
-                "id", "name", "run_type", "start_time", "end_time", "status", "error", "extra", "events", "inputs",
-                "inputs_preview", "inputs_s3_urls", "inputs_or_signed_url", "outputs", "outputs_preview", "outputs_s3_urls",
-                "outputs_or_signed_url", "s3_urls", "error_or_signed_url", "events_or_signed_url", "extra_or_signed_url",
-                "serialized_or_signed_url", "parent_run_id", "session_id",
-                "serialized", "reference_example_id", "reference_dataset_id", "total_tokens", "prompt_tokens",
-                "prompt_token_details", "completion_tokens", "completion_token_details", "total_cost", "prompt_cost",
-                "prompt_cost_details", "completion_cost", "completion_cost_details", "price_model_id", "first_token_time",
-                "trace_id", "dotted_order", "last_queued_at", "feedback_stats", "child_run_ids", "parent_run_ids",
-                "tags", "in_dataset", "app_path", "share_token", "trace_tier", "trace_first_received_at", "ttl_seconds",
-                "trace_upgrade", "thread_id", "trace_min_max_start_time",
-            ],
+            "project_ids": [self.config["session_id"]],
+            "min_start_time": min_start_time,
+            "max_start_time": self._sync_upper_bound,
+            "page_size": self.page_size,
+            "selects": RUN_SELECTS,
+            "include_subtree_usage": True,
         }
-        self.logger.info(f"Final filter {filter_str}")
+        custom_filter = self.config.get("filter")
+        if custom_filter:
+            payload["filter"] = custom_filter
+        if self._roots_only():
+            payload["is_root"] = True
+
+        self.logger.info(
+            f"Window {min_start_time} .. {self._sync_upper_bound}, filter={custom_filter}, is_root={self._roots_only()}"
+        )
         if next_page_token:
             self.logger.info(f"Using cursor {next_page_token}")
             payload["cursor"] = next_page_token
@@ -207,10 +252,10 @@ class LangSmithStream(RESTStream):
         return payload
 
     def post_process(self, row, context=None):
-        return strip_null_characters(row)
+        return strip_null_characters(to_v1_shape(row))
 
     def parse_response(self, response):
-        results = response.json().get("runs", [])
+        results = response.json().get("items", [])
         delay = float(self.config.get("request_delay_seconds", DEFAULT_REQUEST_DELAY_SECONDS))
         if delay > 0:
             time.sleep(delay)
@@ -247,17 +292,23 @@ class LangSmithTap(Tap):
             description="LangSmith API base URL. Override for self-hosted deployments.",
         ),
         th.Property(
+            "workspace_id",
+            th.StringType,
+            required=False,
+            description="Workspace UUID sent as X-Tenant-Id. Required only for organization-scoped service keys.",
+        ),
+        th.Property(
             "is_root_only",
             th.BooleanType,
             required=False,
             default=DEFAULT_IS_ROOT_ONLY,
-            description="If true (default), only extracts root runs (eq(is_root, true)). Ignored when `filter` is set.",
+            description="If true (default), only extracts root runs (is_root=true). Ignored when `filter` is set.",
         ),
         th.Property(
             "filter",
             th.StringType,
             required=False,
-            description="Custom LangSmith filter expression. When set, replaces the is_root_only default. The replication-key bookmark is appended automatically.",
+            description="Custom LangSmith filter expression. When set, replaces the is_root_only default. The bookmark is sent as min_start_time.",
         ),
         th.Property(
             "lookback_hours",
@@ -265,6 +316,13 @@ class LangSmithTap(Tap):
             required=False,
             default=DEFAULT_LOOKBACK_HOURS,
             description="Hours to look back on first run when no state bookmark and no start_time are set.",
+        ),
+        th.Property(
+            "overlap_minutes",
+            th.IntegerType,
+            required=False,
+            default=DEFAULT_OVERLAP_MINUTES,
+            description="Minutes re-read before the state bookmark, so runs that were still pending or arrived late get their final values.",
         ),
         th.Property(
             "request_delay_seconds",
